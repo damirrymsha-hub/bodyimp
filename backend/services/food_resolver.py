@@ -6,6 +6,7 @@ RAG-резолвер КБЖУ: сопоставляет распознанные
 """
 import re
 from difflib import SequenceMatcher
+from functools import lru_cache
 
 from data.nutrition_reference import REFERENCE_FOODS, PIECE_WEIGHTS
 from data.foods_database import FOODS_DATABASE
@@ -45,6 +46,50 @@ def _build_index():
 
 
 _INDEX = _build_index()
+# При равенстве оценок прежний поиск выбирал первое совпадение.
+_EXACT = dict(reversed(_INDEX))
+
+
+def _catalog_name(name: str) -> str:
+    return " ".join(name.lower().replace("ё", "е").replace(",", ".").split())
+
+
+_CATALOG = {_catalog_name(f["name"]): f for f in FOODS_DATABASE}
+_WEIGHT = r"(?P<amount>\d+(?:[.,]\d+)?)\s*(?P<unit>кг|граммов|грамма|грамм|г)"
+_WEIGHT_LAST = re.compile(r"(?P<name>.+?)\s+" + _WEIGHT)
+_WEIGHT_FIRST = re.compile(_WEIGHT + r"\s+(?P<name>.+)")
+
+
+def weighed_food(description: str) -> dict | None:
+    """Считаем только полностью разобранную запись с явным весом каждой позиции."""
+    parts = re.split(r"\s*(?:\+|;|\n|(?<!\d),|,(?!\d))\s*|\s+и\s+", description.strip().lower())
+    items = []
+    names = []
+    total_g = 0.0
+    totals = dict.fromkeys(("calories", "protein", "fat", "carbs"), 0.0)
+    for part in parts:
+        match = _WEIGHT_LAST.fullmatch(part) or _WEIGHT_FIRST.fullmatch(part)
+        if not match:
+            return None
+        product = _CATALOG.get(_catalog_name(match["name"]))
+        if not product:
+            return None
+        amount = float(match["amount"].replace(",", "."))
+        grams = amount * 1000 if match["unit"] == "кг" else amount
+        if not 0 < grams <= 2000:
+            return None
+        name = product["name"]
+        names.append(name)
+        items.append(f"{name} ({grams:g} г)")
+        total_g += grams
+        for field in totals:
+            totals[field] += product[field + "_per_100g"] * grams / 100
+    return {
+        "name": ", ".join(names)[:120], "portion_g": round(total_g),
+        "calories": round(totals["calories"]),
+        "protein_g": round(totals["protein"], 1), "fat_g": round(totals["fat"], 1),
+        "carbs_g": round(totals["carbs"], 1), "items": items, "method": "catalog",
+    }
 
 
 def _similarity(query: str, alias: str) -> float:
@@ -65,9 +110,12 @@ def _similarity(query: str, alias: str) -> float:
     return ratio
 
 
+@lru_cache(maxsize=512)
 def match_food(name: str):
     """Ищет продукт в справочнике. Возвращает (запись, score) либо (None, score)."""
     q = _normalize(name)
+    if q in _EXACT:
+        return _EXACT[q], 1.0
     best, best_score = None, 0.0
     for alias, entry in _INDEX:
         s = _similarity(q, alias)

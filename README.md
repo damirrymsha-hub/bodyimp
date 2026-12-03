@@ -76,12 +76,21 @@ Dev-сервер: `http://localhost:5173`. Сборка для деплоя — 
 
 ```
 OPENROUTER_API_KEY=sk-or-...
+OPENAI_API_KEY=
+OPENAI_MODEL=gpt-5.4-mini
 TELEGRAM_BOT_TOKEN=...
 DATABASE_URL=sqlite:///./bodyimp.db
 FRONTEND_URL=https://your-frontend.vercel.app
 APP_NAME=BodyImp
 ENV=dev   # production → CORS только для FRONTEND_URL
 ```
+
+Для распознавания через OpenAI добавьте `OPENAI_API_KEY` в Environment бэкенда Render.
+Ключ должен относиться к проекту API с доступной квотой. При отсутствии ключа,
+таймауте или ошибке сервиса запрос обрабатывают бесплатные модели OpenRouter.
+Резерв использует `openrouter/free` или бесплатные модели с суффиксом `:free` из `AI_MODELS`.
+Ответ «еда не найдена» завершает распознавание. Удаление `OPENAI_API_KEY` и перезапуск
+возвращают полностью бесплатный режим OpenRouter.
 
 `frontend/.env`:
 

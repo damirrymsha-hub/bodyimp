@@ -24,7 +24,7 @@ from services.openrouter_service import (
     VISION_MODELS,
     compress_image_base64,
 )
-from services.food_resolver import resolve_items
+from services.food_resolver import resolve_items, weighed_food
 from services.ai_errors import AnalysisError, provider_error
 
 logger = logging.getLogger(__name__)
@@ -33,6 +33,11 @@ logger = logging.getLogger(__name__)
 ENSEMBLE_ENABLED = os.getenv("AI_ENSEMBLE", "0") != "0"
 # Общий бюджет короче клиентского таймаута; модели не вызываются повторно.
 ANALYSIS_TIMEOUT = 38.0
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "").strip() or "gpt-5.4-mini"
+PRIMARY_TIMEOUT = 16.0
+_openai_retry_at = 0.0
+_client: httpx.AsyncClient | None = None
 _model_cooldown = {}
 _account_cooldown = None
 
@@ -59,6 +64,30 @@ RECOGNITION_SCHEMA = {
 
 class RecognitionFormatError(ValueError):
     """Код ошибки не содержит пользовательского ввода или ответа модели."""
+
+
+class RecognitionRefused(AnalysisError):
+    """Отказ модели окончателен для данного запроса."""
+
+
+def _http_client() -> httpx.AsyncClient:
+    global _client
+    if _client is None:
+        _client = httpx.AsyncClient(timeout=30.0)
+    return _client
+
+
+async def close_client():
+    global _client
+    if _client is not None:
+        await _client.aclose()
+        _client = None
+
+
+def free_models() -> list[str]:
+    # Старая конфигурация может содержать платные модели. Резерв всегда бесплатный.
+    configured = (m for m in VISION_MODELS if m == "openrouter/free" or m.endswith(":free"))
+    return list(dict.fromkeys(configured))[:4] or ["openrouter/free"]
 
 
 # Few-shot примеры: показываем модели, КАК раскладывать еду на позиции и граммы.
@@ -116,52 +145,58 @@ def _extract_json(content: str) -> dict:
         raise RecognitionFormatError("invalid_json") from exc
 
 
-async def _recognize(model: str, user_content) -> dict:
+async def _recognize(model: str, user_content, *, direct: bool = False) -> dict:
     """Один запрос распознавания состава к конкретной модели."""
     headers = {
-        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+        "Authorization": f"Bearer {OPENAI_API_KEY if direct else OPENROUTER_API_KEY}",
         "Content-Type": "application/json",
-        "HTTP-Referer": "https://bodyimp.app",
-        "X-Title": "BodyImp",
     }
     payload = {
         "model": model,
-        "max_tokens": 1800,
-        "temperature": 0.1,
         "response_format": {"type": "json_schema", "json_schema": {
             "name": "food_recognition", "strict": True, "schema": RECOGNITION_SCHEMA,
         }},
-        "provider": {"require_parameters": True},
-        "reasoning": {"enabled": False},
         "messages": [
             {"role": "system", "content": RECOGNIZE_SYSTEM_PROMPT},
             {"role": "user", "content": user_content},
         ],
     }
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        r = await client.post(
-            f"{OPENROUTER_BASE_URL}/chat/completions", headers=headers, json=payload
-        )
-        try:
-            data = r.json()
-        except ValueError:
-            data = {}
-        if r.is_error or data.get("error"):
-            err = data.get("error", {})
-            # Логируем только код и категорию, без ключа, фото и описания еды.
-            failure = provider_error(r, err)
-            logger.warning("AI provider model=%s status=%s terminal=%s retry_after=%s", model, r.status_code, failure.terminal, failure.retry_after)
-            raise failure
-        choice_error = (data.get("choices") or [{}])[0].get("error")
-        if choice_error:
-            raise provider_error(r, choice_error)
-    choice = (data.get("choices") or [{}])[0]
+    if direct:
+        base_url = "https://api.openai.com/v1"
+        payload.update(max_completion_tokens=1800, store=False)
+    else:
+        base_url = OPENROUTER_BASE_URL
+        headers.update({"HTTP-Referer": "https://bodyimp.app", "X-Title": "BodyImp"})
+        payload.update(max_tokens=1800, temperature=0.1, provider={"require_parameters": True}, reasoning={"enabled": False})
+    r = await _http_client().post(f"{base_url}/chat/completions", headers=headers, json=payload)
+    try:
+        data = r.json()
+    except ValueError:
+        data = {}
+    if not isinstance(data, dict):
+        raise RecognitionFormatError("invalid_response")
+    choices = data.get("choices") or [{}]
+    if not isinstance(choices, list) or not isinstance(choices[0], dict):
+        raise RecognitionFormatError("invalid_choices")
+    choice = choices[0]
+    err = data.get("error") or choice.get("error")
+    if isinstance(err, dict) and err.get("code") in ("content_policy_violation", "content_filter", "moderation_blocked"):
+        raise RecognitionRefused("Модель не смогла обработать этот ввод. Попробуй другое описание или фото.", status=422)
+    if err or r.is_error:
+        failure = provider_error(r, err)
+        logger.warning("AI provider model=%s status=%s retry_after=%s", model, r.status_code, failure.retry_after)
+        raise failure
     # Только технические метаданные: помогают отличить лимит токенов от неверной схемы.
     finish = choice.get("finish_reason")
+    message = choice.get("message") or {}
+    if not isinstance(message, dict):
+        raise RecognitionFormatError("invalid_message")
+    if finish == "content_filter" or message.get("refusal"):
+        raise RecognitionRefused("Модель не смогла обработать этот ввод. Попробуй другое описание или фото.", status=422)
     logger.info("AI completion requested=%s actual=%s finish=%s", model, data.get("model"), finish)
     if finish == "length":
         raise RecognitionFormatError("truncated_output")
-    content = choice.get("message", {}).get("content", "")
+    content = message.get("content", "")
     if isinstance(content, list):
         content = "".join(block.get("text", "") for block in content
                           if isinstance(block, dict) and isinstance(block.get("text"), str))
@@ -226,13 +261,36 @@ def _finalize(recognition: dict, model: str) -> dict | None:
 
 async def analyze_v2(user_content) -> dict:
     """Единый бюджет времени включает весь перебор, а не каждую попытку отдельно."""
-    global _account_cooldown
-    if not OPENROUTER_API_KEY:
+    global _openai_retry_at
+    if not (OPENAI_API_KEY or OPENROUTER_API_KEY):
         raise AnalysisError("Сервис ИИ не настроен. Сообщи владельцу приложения.", terminal=True)
-    if _account_cooldown and _account_cooldown[0] > time.monotonic():
-        raise _account_cooldown[1]
     try:
         async with asyncio.timeout(ANALYSIS_TIMEOUT):
+            fallback_ready = OPENROUTER_API_KEY and not (
+                _account_cooldown and _account_cooldown[0] > time.monotonic())
+            if OPENAI_API_KEY and (not fallback_ready or time.monotonic() >= _openai_retry_at):
+                try:
+                    async with asyncio.timeout(PRIMARY_TIMEOUT if fallback_ready else ANALYSIS_TIMEOUT):
+                        recognition = await _recognize(OPENAI_MODEL, user_content, direct=True)
+                    if recognition.get("error") == "no_food":
+                        return {"error": "no_food"}
+                    final = _finalize(recognition, OPENAI_MODEL)
+                    if final is None:
+                        raise RecognitionFormatError("empty_result")
+                    final.pop("_match_ratio", None)
+                    return final
+                except RecognitionRefused:
+                    raise
+                except (AnalysisError, httpx.HTTPError, TimeoutError, ValueError) as exc:
+                    logger.warning("OpenAI unavailable reason=%s fallback=%s", type(exc).__name__, bool(fallback_ready))
+                    if not fallback_ready:
+                        if isinstance(exc, (AnalysisError, TimeoutError)):
+                            raise
+                        raise AnalysisError("Не удалось получить ответ от OpenAI.", status=502) from exc
+                    if isinstance(exc, AnalysisError) and (exc.terminal or exc.retry_after):
+                        _openai_retry_at = time.monotonic() + (exc.retry_after or 60)
+            if _account_cooldown and _account_cooldown[0] > time.monotonic():
+                raise _account_cooldown[1]
             return await _analyze_candidates(user_content)
     except TimeoutError:
         raise AnalysisError("ИИ не успел ответить. Попробуй ещё раз позже.", status=504)
@@ -244,8 +302,7 @@ async def _analyze_candidates(user_content) -> dict:
     no_food = False
     last_error = None
     # Ансамбль сохраняется как явная настройка; по умолчанию экономим квоту.
-    models = list(dict.fromkeys(VISION_MODELS))[:4]
-    for model in models:
+    for model in free_models():
         cooldown = _model_cooldown.get(model)
         if cooldown and cooldown[0] > time.monotonic():
             last_error = cooldown[1]
@@ -262,6 +319,8 @@ async def _analyze_candidates(user_content) -> dict:
                 candidates.append(final)
                 if not ENSEMBLE_ENABLED or len(candidates) >= 2:
                     break
+        except RecognitionRefused:
+            raise
         except AnalysisError as exc:
             last_error = exc
             if exc.terminal:
@@ -292,13 +351,16 @@ async def _analyze_candidates(user_content) -> dict:
 
 async def analyze_text_v2(description: str) -> dict:
     """Анализ текстового описания через пайплайн v2."""
+    local = weighed_food(description)
+    if local is not None:
+        return local
     return await analyze_v2(description.strip())
 
 
 async def analyze_photo_v2(image_base64: str, mime_type: str = "image/jpeg") -> dict:
     """Анализ фото через пайплайн v2 (то же распознавание состава)."""
     try:
-        image_base64 = compress_image_base64(image_base64, max_size_kb=400)
+        image_base64 = await asyncio.to_thread(compress_image_base64, image_base64, max_size_kb=400)
     except ValueError:
         raise AnalysisError("Не удалось прочитать фото. Выбери JPEG, PNG или WebP.", status=400)
     mime_type = "image/jpeg"  # После нормализации байты всегда соответствуют MIME.

@@ -147,14 +147,15 @@ def root():
 
     Только доступность процесса: монитор не должен будить базу Neon.
     """
-    from services.openrouter_service import VISION_MODELS
+    from services.nutrition_ai import OPENAI_API_KEY, OPENAI_MODEL, OPENROUTER_API_KEY, free_models
 
     return {
         "app": APP_NAME,
         "status": "ok",
         # Список моделей ИИ: бесплатные модели исчезают из каталога и упираются
         # в лимиты, поэтому важно видеть, что именно работает в проде сейчас.
-        "ai_models": VISION_MODELS,
+        "ai_primary": "openai" if OPENAI_API_KEY else "openrouter" if OPENROUTER_API_KEY else None,
+        "ai_models": ([OPENAI_MODEL] if OPENAI_API_KEY else []) + (free_models() if OPENROUTER_API_KEY else []),
     }
 
 
@@ -293,6 +294,8 @@ async def on_startup():
 async def on_shutdown():
     """Корректно останавливает бота при завершении приложения."""
     global _bot_app
+    from services.nutrition_ai import close_client
+    await close_client()
     if _bot_app is not None:
         # Раздельный suppress: в webhook-режиме updater не запускался,
         # его stop() бросит исключение — не должен мешать остальной очистке.

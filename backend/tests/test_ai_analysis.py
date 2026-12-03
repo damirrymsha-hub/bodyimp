@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import io
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -26,7 +27,9 @@ class AnalysisTests(unittest.IsolatedAsyncioTestCase):
         ai._model_cooldown.clear()
         ai._account_cooldown = None
         self.patches = [patch.object(ai, "OPENROUTER_API_KEY", "test"),
-                        patch.object(ai, "VISION_MODELS", ["first", "second"]),
+                        patch.object(ai, "OPENAI_API_KEY", ""),
+                        patch.object(ai, "_openai_retry_at", 0.0),
+                        patch.object(ai, "VISION_MODELS", ["first:free", "second:free"]),
                         patch.object(ai, "ENSEMBLE_ENABLED", False)]
         for p in self.patches:
             p.start()
@@ -38,7 +41,8 @@ class AnalysisTests(unittest.IsolatedAsyncioTestCase):
             calls.append(request)
             return responses.pop(0)
         client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-        return patch.object(ai.httpx, "AsyncClient", return_value=client), calls
+        self.addAsyncCleanup(client.aclose)
+        return patch.object(ai, "_http_client", return_value=client), calls
 
     async def test_success_uses_database_and_one_request(self):
         import json
@@ -108,7 +112,75 @@ class AnalysisTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(ai, "_recognize", recognize):
             result = await ai.analyze_text_v2("яйца")
         self.assertEqual(recognize.await_count, 2)
-        self.assertEqual(result["model"], "second")
+        self.assertEqual(result["model"], "second:free")
+
+    async def test_openai_alone_handles_text_and_images(self):
+        body = {"choices": [{"message": {"content": json.dumps(RECOGNITION)}}]}
+        mock, calls = self.http([httpx.Response(200, json=body) for _ in range(2)])
+        image = io.BytesIO()
+        Image.new("RGB", (40, 40)).save(image, "PNG")
+        with patch.object(ai, "OPENAI_API_KEY", "primary"), mock:
+            await ai.analyze_text_v2("омлет с сыром")
+            await ai.analyze_photo_v2(base64.b64encode(image.getvalue()).decode(), "image/png")
+        self.assertEqual([r.url.host for r in calls], ["api.openai.com"] * 2)
+        for req in calls:
+            sent = json.loads(req.content)
+            self.assertEqual(req.headers["Authorization"], "Bearer primary")
+            self.assertNotIn("provider", sent)
+            self.assertNotIn("reasoning", sent)
+            self.assertTrue(sent["response_format"]["json_schema"]["strict"])
+        self.assertIn("image_url", json.loads(calls[1].content)["messages"][1]["content"][0])
+
+    async def test_primary_quota_then_free_only_with_independent_keys(self):
+        ok = {"choices": [{"message": {"content": json.dumps(RECOGNITION)}}]}
+        mock, calls = self.http([httpx.Response(429, json={"error": {"code": "insufficient_quota"}}),
+                                 httpx.Response(200, json=ok), httpx.Response(200, json=ok)])
+        with patch.object(ai, "OPENAI_API_KEY", "primary"), patch.object(ai, "VISION_MODELS", ["paid/model"]), mock:
+            for _ in range(2):
+                result = await ai.analyze_text_v2("омлет с сыром")
+                self.assertEqual(result["model"], "openrouter/free")
+        self.assertEqual([r.url.host for r in calls], ["api.openai.com", "openrouter.ai", "openrouter.ai"])
+        self.assertEqual([r.headers["Authorization"] for r in calls], ["Bearer primary", "Bearer test", "Bearer test"])
+
+    async def test_primary_timeout_reserves_time_for_free_model(self):
+        async def recognize(model, content, *, direct=False):
+            if direct:
+                await asyncio.sleep(10)
+            return RECOGNITION
+        with patch.object(ai, "OPENAI_API_KEY", "primary"), patch.object(ai, "PRIMARY_TIMEOUT", .005), \
+                patch.object(ai, "_recognize", side_effect=recognize) as mock:
+            self.assertEqual((await ai.analyze_text_v2("омлет"))["model"], "first:free")
+            self.assertEqual(mock.await_count, 2)
+
+    async def test_no_food_and_refusal_are_final(self):
+        mock, calls = self.http([httpx.Response(200, json={"choices": [{"message": {"content": '{"error":"no_food"}'}}]}),
+                                 httpx.Response(200, json={"choices": [{"message": {"refusal": "refused"}}]})])
+        with patch.object(ai, "OPENAI_API_KEY", "primary"), mock:
+            self.assertEqual(await ai.analyze_text_v2("карандаш"), {"error": "no_food"})
+            with self.assertRaises(ai.RecognitionRefused):
+                await ai.analyze_text_v2("пример")
+        self.assertEqual([r.url.host for r in calls], ["api.openai.com"] * 2)
+
+    async def test_malformed_primary_output_uses_free_reserve(self):
+        mock, calls = self.http([httpx.Response(200, json={"choices": [{"message": {"content": "{}"}}]}),
+                                 httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(RECOGNITION)}}]})])
+        with patch.object(ai, "OPENAI_API_KEY", "primary"), mock:
+            result = await ai.analyze_text_v2("омлет")
+        self.assertEqual(result["model"], "first:free")
+        self.assertEqual(len(calls), 2)
+
+    async def test_weighed_meal_uses_catalog_even_without_keys(self):
+        with patch.object(ai, "OPENROUTER_API_KEY", ""), patch.object(ai, "_recognize") as recognize:
+            result = await ai.analyze_text_v2("Банан 120 г + 0,2 кг творог 5%")
+            self.assertEqual(result["method"], "catalog")
+            self.assertEqual((result["portion_g"], result["calories"], result["protein_g"]), (320, 349, 35.3))
+            self.assertEqual((await ai.analyze_text_v2("Сметана 15% 100 г"))["calories"], 158)
+            recognize.assert_not_called()
+
+    def test_partial_meals_units_and_ambiguous_names_defer(self):
+        for text in ("банан 120 г и йогурт", "банан 120–150 г", "тарелка борща", "рис 200 г",
+                     "банан 120 мл", "масло 5 г", "банан 0 г", "банан 120 г без кожуры"):
+            self.assertIsNone(ai.weighed_food(text), text)
 
     async def test_http_200_error_is_not_food(self):
         mock, _ = self.http([httpx.Response(200, json={"error": {"code": 402, "message": "budget"}})])

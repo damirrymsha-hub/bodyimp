@@ -4,6 +4,8 @@ import { useState } from 'react'
 import { Sparkles } from 'lucide-react'
 import { isAxiosError } from 'axios'
 import { analyzeText } from '../api/client'
+import { confirmedMeal, rememberMeal } from '../lib/confirmedMeals'
+import { useUserStore } from '../store/userStore'
 import type { PhotoAnalysisResult } from '../types'
 import { haptic } from '../lib/telegram'
 import AnalysisResultCard from './AnalysisResultCard'
@@ -21,13 +23,14 @@ const EXAMPLES = [
 ]
 
 export default function DescribeFood({ onConfirm, onManual }: Props) {
+  const telegramId = useUserStore(state => state.user?.telegram_id)
   const [text, setText] = useState('')
   const [loading, setLoading] = useState(false)
   const [failed, setFailed] = useState(false)
   const [errorMessage, setErrorMessage] = useState('')
   const [result, setResult] = useState<PhotoAnalysisResult | null>(null)
 
-  async function analyze() {
+  async function analyze(fresh = false) {
     const description = text.trim()
     if (description.length < 3) return
     haptic('light')
@@ -35,7 +38,8 @@ export default function DescribeFood({ onConfirm, onManual }: Props) {
     setFailed(false)
     setResult(null)
     try {
-      const res = await analyzeText(description)
+      const saved = !fresh && telegramId ? confirmedMeal(telegramId, description) : undefined
+      const res: PhotoAnalysisResult = saved ?? await analyzeText(description)
       if (res.error) {
         setErrorMessage(res.detail || 'Еда не распознана. Уточни описание или выбери другое фото.')
         setFailed(true)
@@ -83,13 +87,13 @@ export default function DescribeFood({ onConfirm, onManual }: Props) {
           {failed ? (
             <AnalysisError
               subtitle={errorMessage}
-              onRetry={analyze}
+              onRetry={() => analyze()}
               onManual={onManual}
             />
           ) : (
             <>
               <button
-                onClick={analyze}
+                onClick={() => analyze()}
                 disabled={text.trim().length < 3}
                 className="flex items-center justify-center gap-2 rounded-2xl bg-ink py-4 text-sm font-semibold text-white disabled:opacity-40"
               >
@@ -115,8 +119,11 @@ export default function DescribeFood({ onConfirm, onManual }: Props) {
           result={result}
           source="text"
           inputText={text.trim()}
-          onConfirm={(final) => onConfirm(final)}
-          onRetry={() => setResult(null)}
+          onConfirm={(final) => {
+            if (telegramId) rememberMeal(telegramId, text, final)
+            onConfirm(final)
+          }}
+          onRetry={() => { void analyze(true) }}
         />
       )}
     </div>

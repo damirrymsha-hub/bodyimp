@@ -34,6 +34,7 @@ export default function AnalysisResultCard({
   source,
   inputText,
   onConfirm,
+  onRetry,
 }: Props) {
   const { user } = useUserStore()
   const [editing, setEditing] = useState(false)
@@ -45,6 +46,8 @@ export default function AnalysisResultCard({
 
   const conf = CONFIDENCE_RU[result.confidence ?? ''] ?? null
   const meta = [
+    result.method === 'history' ? 'Из твоих подтверждённых записей' : null,
+    result.method === 'catalog' ? 'По справочнику продуктов' : null,
     result.portion_g != null ? `порция ~${result.portion_g} г` : null,
     conf ? `уверенность ${conf}` : null,
   ]
@@ -156,6 +159,11 @@ export default function AnalysisResultCard({
       )}
 
       {/* Кнопки: Исправить / Добавить */}
+      {result.method === 'history' && !editing && (
+        <button type="button" className="self-start text-sm underline" onClick={onRetry}>
+          Рассчитать заново
+        </button>
+      )}
       <div className="flex gap-2">
         <button
           onClick={() => {
