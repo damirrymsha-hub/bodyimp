@@ -22,7 +22,6 @@ from services.openrouter_service import (
     OPENROUTER_API_KEY,
     OPENROUTER_BASE_URL,
     VISION_MODELS,
-    _loads_salvage,
     compress_image_base64,
 )
 from services.food_resolver import resolve_items
@@ -36,6 +35,31 @@ ENSEMBLE_ENABLED = os.getenv("AI_ENSEMBLE", "0") != "0"
 ANALYSIS_TIMEOUT = 38.0
 _model_cooldown = {}
 _account_cooldown = None
+
+# Схема передаётся провайдеру: одной просьбы «ответь JSON» недостаточно.
+RECOGNITION_SCHEMA = {
+    "type": "object", "additionalProperties": False,
+    "required": ["dish", "items", "confidence", "error"],
+    "properties": {
+        "dish": {"type": "string"},
+        "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
+        "error": {"type": ["string", "null"], "enum": ["no_food", None]},
+        "items": {"type": "array", "items": {
+            "type": "object", "additionalProperties": False,
+            "required": ["name", "grams", "kcal_100", "protein_100", "fat_100", "carbs_100"],
+            "properties": {
+                "name": {"type": "string"},
+                **{field: {"type": "number"} for field in
+                   ("grams", "kcal_100", "protein_100", "fat_100", "carbs_100")},
+            },
+        }},
+    },
+}
+
+
+class RecognitionFormatError(ValueError):
+    """Код ошибки не содержит пользовательского ввода или ответа модели."""
+
 
 # Few-shot примеры: показываем модели, КАК раскладывать еду на позиции и граммы.
 # Значения kcal_100 и т.п. — реалистичные, чтобы фолбэк без базы тоже был точнее.
@@ -64,14 +88,14 @@ Rules:
 - "grams": realistic edible weight. If quantity given by user — respect it. Typical portions: суп тарелка 300-350г, гарнир 150-200г, мясо/рыба 100-150г, хлеб ломтик 30-35г, сметана ложка 25г, масло на тост 10г, стакан напитка 250мл≈250г.
 - Also give your own per-100g estimate: kcal_100, protein_100, fat_100, carbs_100 (numbers).
 - "confidence": high | medium | low.
-- If there is NO food/drink: respond {{"error":"no_food"}}.
+- Include "error": null for food. If there is NO food/drink, respond {{"dish":"","items":[],"confidence":"low","error":"no_food"}}.
 Respond ONLY with a JSON object, no markdown, no explanations.
 
 {FEW_SHOT_EXAMPLES}"""
 
 
 def _extract_json(content: str) -> dict:
-    """Достаёт JSON из ответа модели (markdown-обёртки, лишний текст, обрывы)."""
+    """Снимает обёртку, но не достраивает обрезанные данные о порции."""
     content = (content or "").strip()
     if "```" in content:
         for part in content.split("```"):
@@ -86,7 +110,10 @@ def _extract_json(content: str) -> dict:
         if not m:
             raise json.JSONDecodeError("no JSON found", content, 0)
         content = m.group(0)
-    return _loads_salvage(content)
+    try:
+        return json.loads(content)
+    except json.JSONDecodeError as exc:
+        raise RecognitionFormatError("invalid_json") from exc
 
 
 async def _recognize(model: str, user_content) -> dict:
@@ -101,6 +128,11 @@ async def _recognize(model: str, user_content) -> dict:
         "model": model,
         "max_tokens": 1800,
         "temperature": 0.1,
+        "response_format": {"type": "json_schema", "json_schema": {
+            "name": "food_recognition", "strict": True, "schema": RECOGNITION_SCHEMA,
+        }},
+        "provider": {"require_parameters": True},
+        "reasoning": {"enabled": False},
         "messages": [
             {"role": "system", "content": RECOGNIZE_SYSTEM_PROMPT},
             {"role": "user", "content": user_content},
@@ -123,26 +155,41 @@ async def _recognize(model: str, user_content) -> dict:
         choice_error = (data.get("choices") or [{}])[0].get("error")
         if choice_error:
             raise provider_error(r, choice_error)
-    content = (data.get("choices") or [{}])[0].get("message", {}).get("content", "")
+    choice = (data.get("choices") or [{}])[0]
+    # Только технические метаданные: помогают отличить лимит токенов от неверной схемы.
+    finish = choice.get("finish_reason")
+    logger.info("AI completion requested=%s actual=%s finish=%s", model, data.get("model"), finish)
+    if finish == "length":
+        raise RecognitionFormatError("truncated_output")
+    content = choice.get("message", {}).get("content", "")
+    if isinstance(content, list):
+        content = "".join(block.get("text", "") for block in content
+                          if isinstance(block, dict) and isinstance(block.get("text"), str))
     if not content:
-        raise ValueError("empty content")
+        raise RecognitionFormatError("empty_content")
+    if not isinstance(content, str):
+        raise RecognitionFormatError("invalid_content_type")
     result = _extract_json(content)
     if not isinstance(result, dict):
-        raise ValueError("invalid recognition object")
+        raise RecognitionFormatError("invalid_object")
     if result.get("error") == "no_food":
         return result
     items = result.get("items")
     if not isinstance(items, list) or not 1 <= len(items) <= 50:
-        raise ValueError("invalid items")
+        raise RecognitionFormatError("invalid_items")
     for item in items:
         if not isinstance(item, dict) or not isinstance(item.get("name"), str) or not item["name"].strip():
-            raise ValueError("invalid item")
+            raise RecognitionFormatError("invalid_item_name")
         for field in ("grams", "kcal_100", "protein_100", "fat_100", "carbs_100"):
             value = item.get(field)
+            # Некоторые провайдеры сериализуют числа строками; единицы и пустые значения не угадываем.
+            if isinstance(value, str) and re.fullmatch(r"\d+(?:[.,]\d+)?", value.strip()):
+                value = float(value.strip().replace(",", "."))
+                item[field] = value
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
-                raise ValueError("invalid nutrition number")
+                raise RecognitionFormatError("invalid_number_" + field)
         if item["grams"] <= 0:
-            raise ValueError("invalid weight")
+            raise RecognitionFormatError("invalid_weight")
     logger.info("AI recognition succeeded model=%s items=%d", model, len(items))
     return result
 
@@ -226,7 +273,8 @@ async def _analyze_candidates(user_content) -> dict:
             if exc.retry_after:
                 _model_cooldown[model] = (time.monotonic() + exc.retry_after, exc)
         except (httpx.HTTPError, ValueError, TypeError, KeyError) as exc:
-            logger.warning("AI invalid response model=%s type=%s", model, type(exc).__name__)
+            reason = str(exc) if isinstance(exc, RecognitionFormatError) else type(exc).__name__
+            logger.warning("AI invalid response model=%s reason=%s", model, reason)
             last_error = AnalysisError("Не удалось получить корректный ответ ИИ. Попробуй позже.", status=502)
     if not candidates:
         if no_food:

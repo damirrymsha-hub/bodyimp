@@ -49,6 +49,43 @@ class AnalysisTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["portion_g"], 100)
         self.assertTrue(result["method"].startswith("rag:"))
         self.assertGreater(result["calories"], 100)
+        sent = json.loads(calls[0].content)
+        self.assertEqual(sent["response_format"]["type"], "json_schema")
+        self.assertTrue(sent["response_format"]["json_schema"]["strict"])
+        self.assertFalse(sent["reasoning"]["enabled"])
+
+    async def test_numeric_strings_and_content_blocks(self):
+        import json
+        data = json.loads(json.dumps(RECOGNITION))
+        data["items"][0]["grams"] = "100"
+        data["items"][0]["fat_100"] = "11,0"
+        mock, _ = self.http([httpx.Response(200, json={"choices": [{"message": {
+            "content": [{"type": "text", "text": json.dumps(data)}]}}]})])
+        with mock:
+            result = await ai.analyze_text_v2("яйца 100 г")
+        self.assertEqual(result["portion_g"], 100)
+
+    async def test_empty_and_truncated_output_have_distinct_reasons(self):
+        import json
+        for choice, reason in [
+            ({"message": {"content": ""}, "finish_reason": "stop"}, "empty_content"),
+            ({"message": {"content": json.dumps(RECOGNITION)}, "finish_reason": "length"}, "truncated_output"),
+        ]:
+            mock, _ = self.http([httpx.Response(200, json={"choices": [choice]})])
+            with mock, self.assertRaisesRegex(ai.RecognitionFormatError, reason):
+                await ai._recognize("first", "яйца")
+
+    async def test_missing_numbers_are_not_invented(self):
+        import json
+        data = json.loads(json.dumps(RECOGNITION))
+        del data["items"][0]["grams"]
+        mock, _ = self.http([httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(data)}}]})])
+        with mock, self.assertRaisesRegex(ai.RecognitionFormatError, "invalid_number_grams"):
+            await ai._recognize("first", "яйца")
+
+    def test_partial_json_is_not_silently_repaired(self):
+        with self.assertRaises(ValueError):
+            ai._extract_json('{"dish":"Еда","items":[{"name":"яйцо","grams":100},')
 
     async def test_auth_fails_without_second_model(self):
         mock, calls = self.http([httpx.Response(401, json={"error": {"message": "User not found"}})])
